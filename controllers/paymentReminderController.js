@@ -377,13 +377,14 @@ const sendConfirmationOne = async ({
   date,
   settings,
   sentBy,
+  kind = "confirmation",
 }) => {
   const text = buildConfirmationText(row, amountPaid, remaining, date);
   const logBase = {
     membership_id: row.membership_id,
     name: row.name,
     channel,
-    kind: "confirmation",
+    kind,
     milestone: "confirmation",
     dueLabel: "Payment received",
     amount: amountPaid,
@@ -393,6 +394,17 @@ const sendConfirmationOne = async ({
 
   if (channel === "whatsapp") {
     const wa = settings.whatsapp || {};
+    if (!wa.templateConfirmation || !row.mobile) {
+      return MessageLog.create({
+        ...logBase,
+        to: String(row.mobile || ""),
+        provider: "msg91",
+        status: "failed",
+        error: !row.mobile
+          ? "No mobile number for this member."
+          : "No WhatsApp confirmation template configured in Automation Setup.",
+      });
+    }
     const result = await sendWhatsAppTemplate({
       to: row.mobile,
       templateName: wa.templateConfirmation,
@@ -445,11 +457,28 @@ const sendConfirmationOne = async ({
 
 // Called from the receipt controller right after a receipt is saved.
 // Sends a "payment received" confirmation over each enabled channel.
-const sendPaymentConfirmation = async ({ membership_id, amountPaid }) => {
+//
+// MANUAL mode (notificationController): pass `channels` to force the channel
+// list (enabled toggles are ignored), plus `sentBy`, an optional `date`
+// (the receipt date) and `overrides` { mobile, email }. Manual mode throws on
+// errors and returns the MessageLog rows so the admin sees the outcome.
+const sendPaymentConfirmation = async ({
+  membership_id,
+  amountPaid,
+  date,
+  channels: forcedChannels = null,
+  sentBy = "auto",
+  overrides = {},
+}) => {
+  const manual = Array.isArray(forcedChannels);
+  const logs = [];
   try {
     const settings = await ReminderSettings.getSettings();
     const booking = await SiteBooking.findOne({ membership_id }).lean();
-    if (!booking) return;
+    if (!booking) {
+      if (manual) throw new Error("No site booking for this member.");
+      return logs;
+    }
     const member = await Member.findOne({ membership_id }).lean();
     const receipts = await Receipt.find({
       $or: [{ membershipid: membership_id }, { seniority_no: membership_id }],
@@ -461,28 +490,37 @@ const sendPaymentConfirmation = async ({ membership_id, amountPaid }) => {
     const row = {
       membership_id,
       name: booking.name || member?.name || "",
-      mobile: member?.mobile || booking.mobilenumber || null,
-      email: member?.email || "",
+      mobile:
+        overrides.mobile || member?.mobile || booking.mobilenumber || null,
+      email: overrides.email || member?.email || "",
     };
 
-    const channels = [];
-    if (settings.whatsapp?.enabled) channels.push("whatsapp");
-    if (settings.email?.enabled) channels.push("email");
+    let channels = forcedChannels;
+    if (!manual) {
+      channels = [];
+      if (settings.whatsapp?.enabled) channels.push("whatsapp");
+      if (settings.email?.enabled) channels.push("email");
+    }
 
     for (const ch of channels) {
-      await sendConfirmationOne({
-        row,
-        channel: ch,
-        amountPaid: Number(amountPaid || 0),
-        remaining,
-        date: new Date(),
-        settings,
-        sentBy: "auto",
-      });
+      logs.push(
+        await sendConfirmationOne({
+          row,
+          channel: ch,
+          amountPaid: Number(amountPaid || 0),
+          remaining,
+          date: date ? new Date(date) : new Date(),
+          settings,
+          sentBy: sentBy || "auto",
+          kind: manual ? "manual" : "confirmation",
+        }),
+      );
     }
   } catch (err) {
     console.error("⚠️ sendPaymentConfirmation failed:", err.message);
+    if (manual) throw err;
   }
+  return logs;
 };
 
 exports.sendPaymentConfirmation = sendPaymentConfirmation;

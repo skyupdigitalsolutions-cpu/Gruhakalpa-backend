@@ -5,17 +5,26 @@
 // is created: new member, site booking, fixed deposit, recurring deposit,
 // receipt, and FD certificate.
 //
+// The SAME message builders are also used for MANUAL sends — an admin picking
+// one lead and re-sending a particular notification (receipt, welcome, site
+// booking …) over WhatsApp and/or email. See sendManualNotification below and
+// controllers/notificationController.js.
+//
 // Design notes:
-//  • Every function is FIRE-AND-FORGET. Controllers call it inside setImmediate
-//    (or just `.catch()`) AFTER they've already sent their HTTP response, so a
+//  • Every auto function is FIRE-AND-FORGET. Controllers call it inside
+//    setImmediate AFTER they've already sent their HTTP response, so a
 //    messaging failure can never break the create request or slow it down.
-//  • Channels respect the Automation Setup toggles (settings.whatsapp.enabled /
-//    settings.email.enabled) and the master `eventNotificationsEnabled` switch.
+//  • AUTO sends respect the Automation Setup toggles (settings.whatsapp.enabled
+//    / settings.email.enabled) and the master `eventNotificationsEnabled`.
+//  • MANUAL sends ignore those toggles — the admin explicitly chose the
+//    channel(s) — but still use the configured template names / number.
+//    A manual send that can't go out (no mobile, no email, no template) is
+//    logged as FAILED with the reason, so the admin sees why.
 //  • Receipt and FD-certificate messages attach the PDF:
 //       – WhatsApp: via the template's DOCUMENT header (public Cloudinary URL)
 //       – Email:    via base64 attachment (utils/mailer.js already supports it)
-//    The other events have no PDF, so they send text only.
-//  • Every attempt is written to MessageLog (kind:"event") for the Messages tab.
+//  • Every attempt is written to MessageLog (kind:"event" for auto,
+//    kind:"manual" for admin-initiated sends).
 // ─────────────────────────────────────────────────────────────────────────
 
 const ReminderSettings = require("../models/ReminderSettings");
@@ -58,8 +67,19 @@ const resolveContact = async ({ membership_id, name, mobile, email }) => {
   };
 };
 
-// Core sender used by every event. Sends WhatsApp + email per the enabled
-// channels and logs each attempt. Never throws.
+// Write one MessageLog row. Never throws — returns the saved doc, or a plain
+// object describing the attempt if the log itself could not be saved.
+const writeLog = async (doc) => {
+  try {
+    return await MessageLog.create(doc);
+  } catch (e) {
+    console.error("⚠️ MessageLog write failed:", e.message);
+    return { ...doc, _logError: e.message };
+  }
+};
+
+// Core sender used by every event. Sends WhatsApp + email and logs each
+// attempt. Returns the array of MessageLog rows it wrote.
 //
 // @param opts.kindLabel     short human label used in logs ("Receipt" etc.)
 // @param opts.templateName  MSG91 template for this event (may be blank → skip)
@@ -71,6 +91,12 @@ const resolveContact = async ({ membership_id, name, mobile, email }) => {
 // @param opts.emailBody     email plain-text body
 // @param opts.pdfBase64     base64 PDF for the email attachment (optional)
 // @param opts.pdfFilename   filename for the email attachment (optional)
+// @param opts.channels      MANUAL mode: ["whatsapp"], ["email"] or both.
+//                           When set, the enabled toggles + master switch are
+//                           ignored and skipEmail has no effect.
+// @param opts.sentBy        who triggered it ("auto" or the admin id)
+// @param opts.dueLabel      shown in the "For" column of the Messages tab
+// @param opts.amount        shown in the "Amount" column of the Messages tab
 const dispatch = async ({
   membership_id,
   name,
@@ -87,21 +113,29 @@ const dispatch = async ({
   pdfBase64 = null,
   pdfFilename = null,
   // When true, only the WhatsApp is sent and the email is skipped. Used for
-  // the receipt event, where an existing email flow in receiptController
+  // the AUTO receipt event, where an existing email flow in receiptController
   // already sends the customer their receipt email — so we avoid a duplicate.
   skipEmail = false,
+  channels = null,
+  sentBy = "auto",
+  dueLabel = "",
+  amount = 0,
 }) => {
+  const manual = Array.isArray(channels);
+  const logs = [];
+
   let settings;
   try {
     settings = await ReminderSettings.getSettings();
   } catch (e) {
     console.error("⚠️ event notify: could not load settings:", e.message);
-    return;
+    if (manual) throw e;
+    return logs;
   }
 
-  if (settings.eventNotificationsEnabled === false) {
+  if (!manual && settings.eventNotificationsEnabled === false) {
     console.log(`ℹ️ Event notifications disabled — skipping ${kindLabel}.`);
-    return;
+    return logs;
   }
 
   const contact = await resolveContact({ membership_id, name, mobile, email });
@@ -110,104 +144,145 @@ const dispatch = async ({
   const logBase = {
     membership_id: membership_id || "",
     name: contact.name,
-    kind: "event",
+    kind: manual ? "manual" : "event",
     milestone: kindLabel.toLowerCase().replace(/\s+/g, "_"),
-    sentBy: "auto",
+    dueLabel: dueLabel || kindLabel,
+    amount: Number(amount) || 0,
+    sentBy: sentBy || "auto",
   };
 
   // ── WhatsApp ──
-  if (wa.enabled && templateName && contact.mobile) {
-    try {
-      const result = await sendWhatsAppTemplate({
-        to: contact.mobile,
-        templateName,
-        integratedNumber: wa.integratedNumber,
-        languageCode: wa.languageCode || "en",
-        bodyValues,
-        bodyNames,
-        documentUrl,
-        documentFilename,
-      });
-      await MessageLog.create({
-        ...logBase,
-        channel: "whatsapp",
-        to: String(contact.mobile),
-        provider: "msg91",
-        body: bodyValues.join(" | "),
-        status: result.success ? "sent" : "failed",
-        error: result.success ? "" : result.error || "",
-        providerMessageId: result.messageId || "",
-      });
-    } catch (e) {
-      console.error(`⚠️ ${kindLabel} WhatsApp failed:`, e.message);
-      await MessageLog.create({
-        ...logBase,
-        channel: "whatsapp",
-        to: String(contact.mobile || ""),
-        provider: "msg91",
-        status: "failed",
-        error: e.message,
-      }).catch(() => {});
+  const wantWa = manual ? channels.includes("whatsapp") : !!wa.enabled;
+  if (wantWa) {
+    const base = {
+      ...logBase,
+      channel: "whatsapp",
+      to: String(contact.mobile || ""),
+      provider: "msg91",
+      body: bodyValues.join(" | "),
+    };
+
+    if (!templateName) {
+      if (manual) {
+        logs.push(
+          await writeLog({
+            ...base,
+            status: "failed",
+            error: `No WhatsApp template configured for "${kindLabel}" in Automation Setup.`,
+          }),
+        );
+      }
+    } else if (!contact.mobile) {
+      console.warn(`⚠️ ${kindLabel}: no mobile number — WhatsApp skipped.`);
+      if (manual) {
+        logs.push(
+          await writeLog({
+            ...base,
+            status: "failed",
+            error: "No mobile number for this member.",
+          }),
+        );
+      }
+    } else {
+      try {
+        const result = await sendWhatsAppTemplate({
+          to: contact.mobile,
+          templateName,
+          integratedNumber: wa.integratedNumber,
+          languageCode: wa.languageCode || "en",
+          bodyValues,
+          bodyNames,
+          documentUrl,
+          documentFilename,
+        });
+        logs.push(
+          await writeLog({
+            ...base,
+            status: result.success ? "sent" : "failed",
+            error: result.success ? "" : result.error || "",
+            providerMessageId: result.messageId || "",
+          }),
+        );
+      } catch (e) {
+        console.error(`⚠️ ${kindLabel} WhatsApp failed:`, e.message);
+        logs.push(await writeLog({ ...base, status: "failed", error: e.message }));
+      }
     }
-  } else if (wa.enabled && templateName && !contact.mobile) {
-    console.warn(`⚠️ ${kindLabel}: no mobile number — WhatsApp skipped.`);
   }
 
   // ── Email ──
   const emailOn = !settings.email || settings.email.enabled !== false;
-  if (!skipEmail && emailOn && contact.email) {
-    try {
-      const result = await sendMail(
-        contact.email,
-        emailSubject,
-        emailBody,
-        pdfBase64,
-        pdfFilename,
-      );
-      await MessageLog.create({
-        ...logBase,
-        channel: "email",
-        to: contact.email,
-        provider: "brevo",
-        subject: emailSubject,
-        body: emailBody,
-        status: result?.success ? "sent" : "sent",
-        providerMessageId: result?.messageId || "",
-      });
-    } catch (e) {
-      console.error(`⚠️ ${kindLabel} email failed:`, e.message);
-      await MessageLog.create({
-        ...logBase,
-        channel: "email",
-        to: contact.email,
-        provider: "brevo",
-        subject: emailSubject,
-        status: "failed",
-        error: e.message,
-      }).catch(() => {});
+  const wantEmail = manual ? channels.includes("email") : !skipEmail && emailOn;
+  if (wantEmail) {
+    const base = {
+      ...logBase,
+      channel: "email",
+      to: contact.email || "",
+      provider: "brevo",
+      subject: emailSubject,
+      body: emailBody,
+    };
+
+    if (!contact.email) {
+      if (manual) {
+        logs.push(
+          await writeLog({
+            ...base,
+            status: "failed",
+            error: "No email address for this member.",
+          }),
+        );
+      }
+    } else {
+      try {
+        const result = await sendMail(
+          contact.email,
+          emailSubject,
+          emailBody,
+          pdfBase64,
+          pdfFilename,
+        );
+        logs.push(
+          await writeLog({
+            ...base,
+            status: "sent",
+            providerMessageId: result?.messageId || "",
+          }),
+        );
+      } catch (e) {
+        console.error(`⚠️ ${kindLabel} email failed:`, e.message);
+        logs.push(await writeLog({ ...base, status: "failed", error: e.message }));
+      }
     }
   }
+
+  return logs;
 };
 
-// ── 1. New member added ──────────────────────────────────────────────────
-const notifyMemberAdded = async (member) => {
+// ─────────────────────────────────────────────────────────────────────────
+// Message builders — each returns the dispatch() options for one event.
+// Shared by the auto notifications and the manual "send to lead" flow.
+// ─────────────────────────────────────────────────────────────────────────
+
+// ── 1. New member added ──
+const buildMemberAdded = async (member) => {
   const membership_id = member.membership_id;
   const name = member.name;
   // The membership-receipt PDF (uploaded by /member-receipt-pdf). When present,
   // it's attached to WhatsApp via the template's document header and to the
-  // email as a file. When absent (e.g. PDF step failed), the message still
-  // goes out as text.
+  // email as a file. When absent, the message still goes out as text.
   const pdfUrl = member._receiptPdfUrl || null;
   const pdfBase64 = member._receiptPdfBase64 || null;
   const pdfFilename =
     member._receiptPdfFilename ||
     `Member_Receipt_${String(membership_id || "").replace(/[^a-zA-Z0-9]/g, "_")}.pdf`;
-  await dispatch({
+  return {
     membership_id,
     name,
     mobile: member.mobile || member.mobilenumber,
     email: member.email,
     kindLabel: "Member Added",
+    dueLabel: "Welcome / Membership",
     templateName: (await ReminderSettings.getSettings()).whatsapp
       ?.templateMemberAdded,
     // Template vars: customer_name, membership_id, membership_type
@@ -226,18 +301,21 @@ const notifyMemberAdded = async (member) => {
       `Team Gruhakalpa`,
     pdfBase64,
     pdfFilename,
-  });
+  };
 };
 
-// ── 2. Site booking created ──────────────────────────────────────────────
-const notifySiteBooking = async (booking) => {
+// ── 2. Site booking created ──
+const buildSiteBooking = async (booking) => {
   const membership_id = booking.membership_id;
   const name = booking.name;
-  await dispatch({
+  return {
     membership_id,
     name,
     mobile: booking.mobilenumber,
+    email: booking._email || undefined,
     kindLabel: "Site Booking",
+    dueLabel: "Site Booking",
+    amount: Number(booking.totalamount) || 0,
     templateName: (await ReminderSettings.getSettings()).whatsapp
       ?.templateSiteBooking,
     // Template vars: customer_name, membership_id, project_name, dimension, amount
@@ -265,18 +343,20 @@ const notifySiteBooking = async (booking) => {
       `Total Amount: ${inr(booking.totalamount)}\n\n` +
       `Thank you for choosing ${SOCIETY}.\n\n` +
       `Team Gruhakalpa`,
-  });
+  };
 };
 
-// ── 3. Fixed Deposit created ─────────────────────────────────────────────
-const notifyFdCreated = async (fd) => {
+// ── 3. Fixed Deposit created ──
+const buildFdCreated = async (fd) => {
   const membership_id = fd.membershipId;
   const name = fd.name;
-  await dispatch({
+  return {
     membership_id,
     name,
     mobile: fd.mobilenumber,
     kindLabel: "FD Created",
+    dueLabel: `FD ${fd.fdrNo || ""}`.trim(),
+    amount: Number(fd.amount) || 0,
     templateName: (await ReminderSettings.getSettings()).whatsapp
       ?.templateFdCreated,
     // Template vars: customer_name, fdr_no, amount, tenure, maturity_date
@@ -304,18 +384,20 @@ const notifyFdCreated = async (fd) => {
       `Interest Rate: ${fd.interestRate || 0}% p.a.\n` +
       `Maturity Date: ${fmtDate(fd.maturityDate) || "-"}\n\n` +
       `Team Gruhakalpa`,
-  });
+  };
 };
 
-// ── 4. Recurring Deposit created ─────────────────────────────────────────
-const notifyRdCreated = async (rd) => {
+// ── 4. Recurring Deposit created ──
+const buildRdCreated = async (rd) => {
   const membership_id = rd.membershipId;
   const name = rd.name;
-  await dispatch({
+  return {
     membership_id,
     name,
     mobile: rd.mobilenumber,
     kindLabel: "RD Created",
+    dueLabel: `RD ${rd.rdNo || ""}`.trim(),
+    amount: Number(rd.monthlyAmount) || 0,
     templateName: (await ReminderSettings.getSettings()).whatsapp
       ?.templateRdCreated,
     // Template vars: customer_name, rd_no, monthly_amount, tenure, maturity_date
@@ -343,13 +425,13 @@ const notifyRdCreated = async (rd) => {
       `Interest Rate: ${rd.interestRate || 0}% p.a.\n` +
       `Maturity Date: ${fmtDate(rd.maturityDate) || "-"}\n\n` +
       `Team Gruhakalpa`,
-  });
+  };
 };
 
-// ── 5. Receipt created (PDF attached) ────────────────────────────────────
+// ── 5. Receipt (PDF attached) ──
 // pdfUrl   = public Cloudinary link (WhatsApp document header)
-// pdfBase64/pdfFilename = for the email attachment (already available at create)
-const notifyReceipt = async ({
+// pdfBase64/pdfFilename = for the email attachment
+const buildReceipt = async ({
   membership_id,
   name,
   mobile,
@@ -362,12 +444,14 @@ const notifyReceipt = async ({
   pdfFilename,
 }) => {
   const filename = pdfFilename || `Receipt_${receiptNo || ""}.pdf`;
-  await dispatch({
+  return {
     membership_id,
     name,
     mobile,
     email,
     kindLabel: "Receipt",
+    dueLabel: `Receipt ${receiptNo || ""}`.trim(),
+    amount: Number(amount) || 0,
     templateName: (await ReminderSettings.getSettings()).whatsapp
       ?.templateReceipt,
     // Template vars: customer_name, receipt_no, amount, payment_type
@@ -386,15 +470,11 @@ const notifyReceipt = async ({
       `Team Gruhakalpa`,
     pdfBase64: pdfBase64 || null,
     pdfFilename: filename,
-    // The receiptController already emails the customer their receipt (with the
-    // login link). Skip the email here so the customer doesn't get a duplicate
-    // — this notification only sends the receipt WhatsApp (with PDF attached).
-    skipEmail: true,
-  });
+  };
 };
 
-// ── 6. FD Certificate generated (PDF attached) ───────────────────────────
-const notifyFdCertificate = async ({
+// ── 6. FD Certificate (PDF attached) ──
+const buildFdCertificate = async ({
   membership_id,
   name,
   mobile,
@@ -407,12 +487,14 @@ const notifyFdCertificate = async ({
   pdfFilename,
 }) => {
   const filename = pdfFilename || `FDCertificate_${fdrNo || ""}.pdf`;
-  await dispatch({
+  return {
     membership_id,
     name,
     mobile,
     email,
     kindLabel: "FD Certificate",
+    dueLabel: `FD Certificate ${fdrNo || ""}`.trim(),
+    amount: Number(amount) || 0,
     templateName: (await ReminderSettings.getSettings()).whatsapp
       ?.templateFdCertificate,
     // Template vars: customer_name, fdr_no, amount, maturity_date
@@ -430,10 +512,71 @@ const notifyFdCertificate = async ({
       `Team Gruhakalpa`,
     pdfBase64: pdfBase64 || null,
     pdfFilename: filename,
-  });
+  };
 };
 
-// Wrap each export so a thrown error can never bubble into a controller.
+// ─────────────────────────────────────────────────────────────────────────
+// AUTO notifications (fired on create) — behaviour unchanged.
+// ─────────────────────────────────────────────────────────────────────────
+const notifyMemberAdded = async (member) =>
+  dispatch(await buildMemberAdded(member));
+
+const notifySiteBooking = async (booking) =>
+  dispatch(await buildSiteBooking(booking));
+
+const notifyFdCreated = async (fd) => dispatch(await buildFdCreated(fd));
+
+const notifyRdCreated = async (rd) => dispatch(await buildRdCreated(rd));
+
+const notifyReceipt = async (args) =>
+  dispatch({
+    ...(await buildReceipt(args)),
+    // The receiptController already emails the customer their receipt (with
+    // the login link). Skip the email here so the customer doesn't get a
+    // duplicate — this notification only sends the receipt WhatsApp.
+    skipEmail: true,
+  });
+
+const notifyFdCertificate = async (args) =>
+  dispatch(await buildFdCertificate(args));
+
+// ─────────────────────────────────────────────────────────────────────────
+// MANUAL send — one lead, one notification, admin-chosen channel(s).
+//
+// @param type      "receipt" | "member_added" | "site_booking"
+//                  | "fd_created" | "rd_created" | "fd_certificate"
+// @param payload   the record / args the matching builder expects
+// @param channels  ["whatsapp"], ["email"] or ["whatsapp","email"]
+// @param sentBy    admin id shown in the Messages tab
+// @param overrides { mobile, email } — optional recipient overrides
+// @returns MessageLog rows (one per channel attempted)
+// Throws on an unknown type; channel failures are returned as failed rows.
+// ─────────────────────────────────────────────────────────────────────────
+const BUILDERS = {
+  receipt: buildReceipt,
+  member_added: buildMemberAdded,
+  site_booking: buildSiteBooking,
+  fd_created: buildFdCreated,
+  rd_created: buildRdCreated,
+  fd_certificate: buildFdCertificate,
+};
+
+const sendManualNotification = async ({
+  type,
+  payload,
+  channels,
+  sentBy = "admin",
+  overrides = {},
+}) => {
+  const build = BUILDERS[type];
+  if (!build) throw new Error(`Unknown notification type: ${type}`);
+  const opts = await build(payload);
+  if (overrides.mobile) opts.mobile = overrides.mobile;
+  if (overrides.email) opts.email = overrides.email;
+  return dispatch({ ...opts, channels, sentBy, skipEmail: false });
+};
+
+// Wrap each auto export so a thrown error can never bubble into a controller.
 const safe = (fn) => (...args) =>
   Promise.resolve()
     .then(() => fn(...args))
@@ -446,4 +589,6 @@ module.exports = {
   notifyRdCreated: safe(notifyRdCreated),
   notifyReceipt: safe(notifyReceipt),
   notifyFdCertificate: safe(notifyFdCertificate),
+  // Manual send — NOT wrapped: the controller awaits it and reports results.
+  sendManualNotification,
 };

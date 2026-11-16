@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const controller = require("../controllers/paymentReminderController");
+const notificationController = require("../controllers/notificationController");
 const authMiddleware = require("../middleware/authMiddleware");
 
 // Allow the run-due endpoint to be hit either by a logged-in admin OR by an
@@ -30,5 +31,17 @@ router.put("/reminder-settings", authMiddleware, controller.updateSettings);
 // Sending
 router.post("/reminders/send", authMiddleware, controller.sendReminder);
 router.post("/reminders/run-due", optionalAuth, controller.runDueEndpoint);
+
+// Manual per-lead notifications (receipt / confirmation / welcome / booking)
+router.get(
+  "/notifications/lead/:membership_id",
+  authMiddleware,
+  notificationController.getLeadOptions,
+);
+router.post(
+  "/notifications/send",
+  authMiddleware,
+  notificationController.sendNotification,
+);
 
 module.exports = router;
