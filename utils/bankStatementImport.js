@@ -385,8 +385,14 @@ const parseStatementGrid = (grid, rowOffset = 0) => {
     if (!date) out.errors.push(isBlank(rawDate) ? "Missing date" : `Invalid date "${rawDate}"`);
 
     let bank = normBank(rawBank);
-    if (bank === null) out.errors.push("Missing bank");
-    else if (bank === undefined) out.errors.push(`Unknown bank "${rawBank}" (use Apex, HDFC, BDCC or Cash)`);
+    if (bank === null) {
+      // Bank column empty — default to Apex (same default the app uses
+      // elsewhere) so the row is still imported. Flagged in the preview.
+      bank = "Apex";
+      out.warnings.push("Bank missing — set to Apex");
+    } else if (bank === undefined) {
+      out.errors.push(`Unknown bank "${rawBank}" (use Apex, HDFC, BDCC or Cash)`);
+    }
 
     if (!credit.ok) out.errors.push(`Invalid credit amount "${rawCredit}"`);
     if (!debit.ok) out.errors.push(`Invalid debit amount "${rawDebit}"`);
@@ -418,14 +424,12 @@ const parseStatementGrid = (grid, rowOffset = 0) => {
       transactionId: txn.value,
     };
 
+    // Rows with no amount are still imported (as ₹0 — no effect on any
+    // balance) so every line of the day book is kept.
     if (credit.ok && debit.ok && !credit.value && !debit.value) {
-      // No amount = not a transaction; other problems on the row don't matter.
-      out.status = "skipped";
-      out.errors = [];
-      out.warnings = ["No credit or debit amount"];
-    } else if (out.errors.length) {
-      out.status = "error";
+      out.warnings.push("No amount — imported as ₹0 (balance not affected)");
     }
+    if (out.errors.length) out.status = "error";
 
     result.rows.push(out);
   });
