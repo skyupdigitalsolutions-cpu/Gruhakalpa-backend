@@ -11,6 +11,10 @@ const authMiddleware = require("../middleware/authMiddleware");
 router.get("/bankstatement/opening", authMiddleware, controller.getOpeningBalance);
 router.put("/bankstatement/opening", authMiddleware, controller.saveOpeningBalance);
 
+// CSV / XLSX import. Body: { rows: [[...cells]], rowOffset, dryRun, applyOpening }
+// dryRun = true returns a preview only; nothing is saved.
+router.post("/bankstatement/import", authMiddleware, controller.importEntries);
+
 router.post("/bankstatement", authMiddleware, controller.createEntry);
 router.get("/bankstatement", authMiddleware, controller.getEntries);
 router.put("/bankstatement/:id", authMiddleware, controller.updateEntry);

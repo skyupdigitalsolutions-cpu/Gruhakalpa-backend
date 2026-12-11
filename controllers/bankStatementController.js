@@ -1,8 +1,11 @@
 const BankStatement = require("../models/BankStatement");
 const BankOpeningBalance = require("../models/BankOpeningBalance");
-
-const VALID_BANKS = ["Apex", "HDFC", "Cash", "BDCC"];
-const VALID_MODES = ["Cash", "UPI", "Cheque", "Netbanking", "DD", "NEFT/RTGS"];
+const {
+  parseStatementGrid,
+  dedupeKey,
+  VALID_BANKS,
+  VALID_MODES,
+} = require("../utils/bankStatementImport");
 
 // Read the opening balance for a single bank (0 if none set yet).
 const getOpeningFor = async (bank) => {
@@ -32,7 +35,8 @@ const recalculateBank = async (bank) => {
   let running = await getOpeningFor(bank);
   const ops = [];
   for (const e of entries) {
-    running += (e.credit || 0) - (e.debit || 0);
+    // Round to paise so float noise (e.g. 333067.4199999) never gets stored.
+    running = Math.round((running + (e.credit || 0) - (e.debit || 0)) * 100) / 100;
     if (e.closingBalance !== running) {
       ops.push({
         updateOne: {
@@ -273,5 +277,189 @@ exports.saveOpeningBalance = async (req, res) => {
     res
       .status(500)
       .json({ success: false, message: "Failed to save opening balance" });
+  }
+};
+
+// POST /bankstatement/import
+// Body: {
+//   rows: [[cell, cell, ...], ...]   raw sheet grid (header row included)
+//   rowOffset: 0                     0-based sheet row of rows[0] (for row numbers)
+//   dryRun: true                     true = preview only, nothing saved
+//   applyOpening: false              also save the file's OPENING BALANCE block
+//   skipDuplicates: true             skip rows already in the statement
+// }
+// All parsing / validation happens here so the preview and the real import
+// always agree. Only rows with status "ok" are inserted.
+exports.importEntries = async (req, res) => {
+  try {
+    const {
+      rows,
+      rowOffset = 0,
+      dryRun = true,
+      applyOpening = false,
+      skipDuplicates = true,
+    } = req.body || {};
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ success: false, message: "No rows received from the file" });
+    }
+    if (rows.length > 20000) {
+      return res.status(400).json({ success: false, message: "File too large — max 20,000 rows per import" });
+    }
+
+    const parsed = parseStatementGrid(rows, Number(rowOffset) || 0);
+    if (parsed.fatal) {
+      return res.status(400).json({ success: false, message: parsed.fatal, data: parsed });
+    }
+
+    // ---- Duplicate detection against records already saved ----
+    const okRows = parsed.rows.filter((r) => r.status === "ok");
+    if (okRows.length) {
+      const dates = okRows.map((r) => r.record.date).sort();
+      const existing = await BankStatement.find({
+        date: {
+          $gte: new Date(`${dates[0]}T00:00:00.000Z`),
+          $lte: new Date(`${dates[dates.length - 1]}T23:59:59.999Z`),
+        },
+      })
+        .select("date bank credit debit transactionId description")
+        .lean();
+      const existingKeys = new Set(existing.map(dedupeKey));
+      okRows.forEach((r) => {
+        if (existingKeys.has(dedupeKey(r.record))) {
+          r.status = skipDuplicates ? "duplicate" : "ok";
+          r.warnings.push("Already exists in the bank statement");
+        }
+      });
+    }
+
+    // ---- Summary ----
+    const toImport = parsed.rows.filter((r) => r.status === "ok");
+    const count = (s) => parsed.rows.filter((r) => r.status === s).length;
+    const totals = toImport.reduce(
+      (acc, r) => {
+        acc.credit += r.record.credit;
+        acc.debit += r.record.debit;
+        acc.byBank[r.record.bank] =
+          (acc.byBank[r.record.bank] || 0) + r.record.credit - r.record.debit;
+        return acc;
+      },
+      { credit: 0, debit: 0, byBank: {} },
+    );
+
+    // File total check: opening + every valid row (incl. duplicates) vs. the
+    // last CLOSING BALANCE value in the file (combined across banks).
+    const allValid = parsed.rows.filter((r) => r.status === "ok" || r.status === "duplicate");
+    const openingSum = parsed.opening
+      ? Object.values(parsed.opening.balances).reduce((s, v) => s + v, 0)
+      : 0;
+    const computedClosing =
+      Math.round(
+        (openingSum + allValid.reduce((s, r) => s + r.record.credit - r.record.debit, 0)) * 100,
+      ) / 100;
+
+    const summary = {
+      totalRows: parsed.rows.length,
+      ready: toImport.length,
+      duplicates: count("duplicate"),
+      skipped: count("skipped"),
+      errors: count("error"),
+      withWarnings: toImport.filter((r) => r.warnings.length).length,
+      credit: Math.round(totals.credit * 100) / 100,
+      debit: Math.round(totals.debit * 100) / 100,
+      netByBank: Object.fromEntries(
+        Object.entries(totals.byBank).map(([b, v]) => [b, Math.round(v * 100) / 100]),
+      ),
+      fileClosingBalance: parsed.fileClosingBalance,
+      computedClosingBalance: computedClosing,
+      closingMatches:
+        parsed.fileClosingBalance === null
+          ? null
+          : Math.abs(parsed.fileClosingBalance - computedClosing) < 0.01,
+      dateRange: toImport.length
+        ? {
+            from: toImport.map((r) => r.record.date).sort()[0],
+            to: toImport.map((r) => r.record.date).sort().slice(-1)[0],
+          }
+        : null,
+    };
+
+    if (dryRun) {
+      return res.json({
+        success: true,
+        dryRun: true,
+        data: {
+          summary,
+          headerRow: parsed.headerRow,
+          columns: parsed.columns,
+          dateFormat: parsed.dateFormat,
+          warnings: parsed.warnings,
+          opening: parsed.opening,
+          rows: parsed.rows,
+        },
+      });
+    }
+
+    // ---- Commit ----
+    const willApplyOpening =
+      applyOpening && parsed.opening && Object.keys(parsed.opening.balances).length > 0;
+
+    if (toImport.length === 0 && !willApplyOpening) {
+      return res.status(400).json({ success: false, message: "Nothing to import — no valid new rows" });
+    }
+
+    const createdBy = req.admin?.username || req.admin?.name || "Admin";
+    const affectedBanks = new Set();
+
+    if (willApplyOpening) {
+      const set = { singleton: "OPENING", updated_by: createdBy };
+      if (parsed.opening.date) set.date = new Date(parsed.opening.date);
+      Object.entries(parsed.opening.balances).forEach(([b, v]) => {
+        set[b] = Math.max(0, v);
+      });
+      await BankOpeningBalance.findOneAndUpdate(
+        { singleton: "OPENING" },
+        { $set: set },
+        { new: true, upsert: true, setDefaultsOnInsert: true },
+      );
+      VALID_BANKS.forEach((b) => affectedBanks.add(b));
+    }
+
+    let inserted = 0;
+    if (toImport.length) {
+      let nextSerial = await getNextSerial();
+      // File order is kept: rows on the same date keep their sheet sequence.
+      const docs = toImport.map((r) => ({
+        ...r.record,
+        date: new Date(r.record.date), // "YYYY-MM-DD" -> UTC midnight, same as the entry form
+        serialNo: nextSerial++,
+        created_by: createdBy,
+      }));
+      const created = await BankStatement.insertMany(docs, { ordered: true });
+      inserted = created.length;
+      created.forEach((d) => affectedBanks.add(d.bank));
+    }
+
+    for (const b of affectedBanks) await recalculateBank(b);
+
+    console.log(
+      `🏦 Bank statement import: ${inserted} inserted, ${summary.duplicates} duplicate, ` +
+        `${summary.skipped} skipped, ${summary.errors} error${willApplyOpening ? ", opening balance updated" : ""}`,
+    );
+
+    res.status(201).json({
+      success: true,
+      dryRun: false,
+      data: {
+        inserted,
+        duplicates: summary.duplicates,
+        skipped: summary.skipped,
+        errors: summary.errors,
+        openingApplied: !!willApplyOpening,
+      },
+    });
+  } catch (err) {
+    console.error("Error importing bank statement:", err);
+    res.status(500).json({ success: false, message: "Failed to import bank statement" });
   }
 };

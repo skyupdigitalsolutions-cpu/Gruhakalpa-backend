@@ -23,10 +23,11 @@ const bankStatementSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
-    // Cash | UPI | Cheque | Netbanking | DD | NEFT/RTGS
+    // Cash | Online | UPI | Cheque | Netbanking | DD | NEFT/RTGS
+    // ("Online" added for the Excel day-book import, where most rows use it.)
     modeOfPayment: {
       type: String,
-      enum: ["Cash", "UPI", "Cheque", "Netbanking", "DD", "NEFT/RTGS"],
+      enum: ["Cash", "Online", "UPI", "Cheque", "Netbanking", "DD", "NEFT/RTGS"],
       default: "Cash",
     },
     // Kept as a free (trimmed) string rather than an enum so the head-of-account
